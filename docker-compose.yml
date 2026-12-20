@@ -1,3 +1,10 @@
+x-pg-client: &pg-client
+  PGHOST: postgres
+  PGPORT: "5432"
+  PGUSER: ${POSTGRES_USER}
+  PGPASSWORD: ${POSTGRES_PASSWORD}
+  PGCONNECT_TIMEOUT: "5"
+
 services:
 
   postgres:
@@ -10,10 +17,28 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10
+
+  db-init:
+    image: postgres:16-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *pg-client
+      PGDATABASE: ${POSTGRES_DB}
+    volumes:
+      - ./database/init:/sql:ro
+    command:
+      - sh
+      - -ec
+      - |
+        for script in /sql/*.sql; do
+          psql -X -w -v ON_ERROR_STOP=1 -f "$$script"
+        done
 
   consul:
     image: hashicorp/consul:latest
