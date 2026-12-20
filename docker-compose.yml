@@ -57,11 +57,15 @@ services:
       context: ./auth_service
     container_name: auth
     environment:
+      <<: *pg-client
+      PGDATABASE: auth_db
       INSTANCE_NAME: auth
       PORT: 8000
       CONSUL_URL: http://consul:8500
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
     depends_on:
+      db-init:
+        condition: service_completed_successfully
       consul:
         condition: service_healthy
     healthcheck:

@@ -1,10 +1,11 @@
-
 import os
 import time
-from uuid import uuid4
+from uuid import UUID
 from typing import Literal
 
 import jwt
+import psycopg
+from psycopg.rows import dict_row
 import requests
 from fastapi import FastAPI, HTTPException, Header
 from pydantic import BaseModel, EmailStr
@@ -13,6 +14,8 @@ from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    with psycopg.connect() as conn:
+        conn.execute("SELECT id, email, password_hash, role FROM users LIMIT 0")
     register_in_consul()
     yield
     deregister_from_consul()
@@ -25,9 +28,6 @@ app = FastAPI(
     root_path="/auth",
     lifespan=lifespan
 )
-
-# In-memory хранилище пользователей
-users = {}
 
 # Настройки JWT
 SECRET_KEY = os.environ["JWT_SECRET"]
@@ -49,7 +49,8 @@ class UserData(BaseModel):
 
 
 class RegisterData(UserData):
-    role: Literal["user", "admin"] = "user"
+    # A public registration cannot grant administrative privileges.
+    role: Literal["user"] = "user"
 
 
 def register_in_consul():
@@ -88,9 +89,6 @@ def deregister_from_consul():
         print(f"Could not deregister from Consul: {error}")
 
 
-
-
-
 # Регистрация пользователя
 @app.post(
     "/api/auth/register",
@@ -99,26 +97,20 @@ def deregister_from_consul():
 )
 @app.post("/register", include_in_schema=False)
 def register(user: RegisterData):
-    if user.email in users:
-        raise HTTPException(
-            status_code=400,
-            detail="User already exists"
-        )
-
-    hashed_password = pwd_context.hash(user.password)
-
-    users[user.email] = {
-        "id": str(uuid4()),
-        "email": user.email,
-        "password": hashed_password,
-        "role": user.role
-    }
-
-    return {
-        "message": "User registered successfully",
-        "email": user.email,
-        "role": user.role
-    }
+    password_hash = pwd_context.hash(user.password)
+    with psycopg.connect(row_factory=dict_row) as conn:
+        saved = conn.execute(
+            """
+            INSERT INTO users (email, password_hash, role)
+            VALUES (%s, %s, 'user')
+            ON CONFLICT (email) DO NOTHING
+            RETURNING email, role
+            """,
+            (user.email, password_hash),
+        ).fetchone()
+    if saved is None:
+        raise HTTPException(status_code=400, detail="User already exists")
+    return {"message": "User registered successfully", **saved}
 
 
 # Аутентификация и получение JWT
@@ -129,26 +121,18 @@ def register(user: RegisterData):
 )
 @app.post("/login", include_in_schema=False)
 def login(user: UserData):
-    saved_user = users.get(user.email)
+    with psycopg.connect(row_factory=dict_row) as conn:
+        saved_user = conn.execute(
+            "SELECT id, role, password_hash FROM users WHERE email = %s",
+            (user.email,),
+        ).fetchone()
 
-    if not saved_user:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid email or password"
-        )
-
-    if not pwd_context.verify(
-        user.password,
-        saved_user["password"]
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid email or password"
-        )
+    if not saved_user or not pwd_context.verify(user.password, saved_user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
 
     token = jwt.encode(
         {
-            "sub": saved_user["id"],
+            "sub": str(saved_user["id"]),
             "role": saved_user["role"],
             "exp": int(time.time()) + 3600
         },
@@ -190,29 +174,18 @@ def me(authorization: str = Header(None)):
             algorithms=[ALGORITHM]
         )
 
-        user_id = payload.get("sub")
+        user_id = UUID(str(payload.get("sub")))
+    except (jwt.InvalidTokenError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid token")
 
-        saved_user = next(
-            (u for u in users.values() if u["id"] == user_id),
-            None
-        )
+    with psycopg.connect(row_factory=dict_row) as conn:
+        saved_user = conn.execute(
+            "SELECT email, role FROM users WHERE id = %s", (user_id,)
+        ).fetchone()
+    if saved_user is None:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    return saved_user
 
-        if saved_user is None:
-            raise HTTPException(
-                status_code=401,
-                detail="Invalid token"
-            )
-
-        return {
-            "email": saved_user["email"],
-            "role": saved_user["role"]
-        }
-
-    except jwt.InvalidTokenError:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid token"
-        )
 
 # ЛР8. Структурированное логирование
 from json_logger import setup_http_logs
