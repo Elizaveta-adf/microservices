@@ -1,8 +1,11 @@
-
 import os
 import time
 from contextlib import asynccontextmanager
 
+from decimal import Decimal
+
+import psycopg
+from psycopg.rows import dict_row
 import requests
 from fastapi import FastAPI, HTTPException, Query, Header, Depends
 from fastapi.security import HTTPBearer
@@ -13,29 +16,10 @@ INSTANCE_NAME = os.getenv("INSTANCE_NAME", "catalog")
 PORT = int(os.getenv("PORT", "8000"))
 CONSUL_URL = os.getenv("CONSUL_URL", "http://consul:8500")
 
-# In-memory хранилище товаров
-products = {
-    1: {"id": 1, "name": "Laptop", "price": 50000.0},
-    2: {"id": 2, "name": "Mouse", "price": 1500.0},
-    3: {"id": 3, "name": "Keyboard", "price": 3500.0}
-}
-
-next_id = 4
-
 
 class Product(BaseModel):
-    name: str = Field(
-        ...,
-        min_length=1,
-        description="Название товара",
-        examples=["Laptop"]
-    )
-    price: float = Field(
-        ...,
-        ge=0,
-        description="Цена товара",
-        examples=[1500.0]
-    )
+    name: str = Field(min_length=1, max_length=255, examples=["Ёлочный шар"])
+    price: Decimal = Field(ge=0, max_digits=12, decimal_places=2, examples=[350.00])
 
 
 # Регистрация сервиса в Consul
@@ -78,6 +62,8 @@ def deregister_from_consul():
 # Запуск и остановка сервиса
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    with psycopg.connect() as conn:
+        conn.execute("SELECT id, name, price FROM products LIMIT 0")
     register_in_consul()
     yield
     deregister_from_consul()
@@ -93,156 +79,90 @@ app = FastAPI(
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
-# Старый endpoint из ЛР2
+
+def require_admin(
+    x_user_role: str = Header(default="", alias="X-User-Role"),
+    token=Depends(bearer_scheme),
+):
+    if x_user_role != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden: admin only")
+
+
+def product_json(row):
+    if row is None:
+        raise HTTPException(status_code=404, detail="Product not found")
+    # Keep prices as JSON numbers for GraphQL, k6 and existing REST clients.
+    return {**row, "price": float(row["price"])}
+
+
 @app.get("/products", include_in_schema=False)
 def get_products():
-    return {
-        "instance_id": INSTANCE_NAME,
-        "products": list(products.values())
-    }
+    with psycopg.connect(row_factory=dict_row) as conn:
+        rows = conn.execute("SELECT id, name, price FROM products ORDER BY id")
+        return {"instance_id": INSTANCE_NAME, "products": [product_json(p) for p in rows]}
 
 
-# REST API ЛР3: список товаров с пагинацией
-@app.get(
-    "/api/catalog/products",
-    tags=["Catalog"],
-    summary="Получение списка товаров с пагинацией",
-    description="Возвращает товары с учётом номера страницы и размера страницы"
-)
-def get_products_paginated(
-    page: int = Query(1, ge=1, description="Номер страницы"),
-    size: int = Query(
-        10,
-        ge=1,
-        le=100,
-        description="Количество товаров на странице"
-    )
-):
-    all_products = list(products.values())
-    total = len(all_products)
-
-    start = (page - 1) * size
-    end = start + size
-
-    return {
-        "instance_id": INSTANCE_NAME,
-        "page": page,
-        "size": size,
-        "total": total,
-        "products": all_products[start:end]
-    }
+@app.get("/api/catalog/products", tags=["Catalog"], summary="Список товаров с пагинацией")
+def get_products_paginated(page: int = Query(1, ge=1), size: int = Query(10, ge=1, le=100)):
+    with psycopg.connect(row_factory=dict_row) as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        total = conn.execute("SELECT count(*) AS n FROM products").fetchone()["n"]
+        rows = conn.execute(
+            "SELECT id, name, price FROM products ORDER BY id LIMIT %s OFFSET %s",
+            (size, min(total, (page - 1) * size)),
+        )
+        return {
+            "instance_id": INSTANCE_NAME,
+            "page": page,
+            "size": size,
+            "total": total,
+            "products": [product_json(p) for p in rows],
+        }
 
 
-# REST API ЛР3: получение товара по ID
-@app.get(
-    "/api/catalog/products/{product_id}",
-    tags=["Catalog"],
-    summary="Получение товара по идентификатору",
-    description="Возвращает товар по его ID или ошибку 404"
-)
+@app.get("/api/catalog/products/{product_id}", tags=["Catalog"], summary="Товар по ID")
 def get_product_by_id(product_id: int):
-    if product_id not in products:
-        raise HTTPException(
-            status_code=404,
-            detail="Product not found"
-        )
-
-    return {
-        "instance_id": INSTANCE_NAME,
-        "product": products[product_id]
-    }
+    with psycopg.connect(row_factory=dict_row) as conn:
+        row = conn.execute(
+            "SELECT id, name, price FROM products WHERE id = %s", (product_id,)
+        ).fetchone()
+    return {"instance_id": INSTANCE_NAME, "product": product_json(row)}
 
 
-# Создание товара — только admin
-@app.post(
-    "/products",
-    tags=["Catalog"],
-    summary="Создание товара",
-    dependencies=[Depends(bearer_scheme)]
-)
-
-def create_product(
-    product: Product,
-    x_user_role: str = Header(default="", alias="X-User-Role")
-):
-    global next_id
-
-    if x_user_role != "admin":
-        raise HTTPException(
-            status_code=403,
-            detail="Forbidden: admin only"
-        )
-
-    product_data = {
-        "id": next_id,
-        "name": product.name,
-        "price": product.price
-    }
-
-    products[next_id] = product_data
-    next_id += 1
-
-    return {
-        "instance_id": INSTANCE_NAME,
-        "product": product_data
-    }
+def change_product(query, params, key="product"):
+    try:
+        with psycopg.connect(row_factory=dict_row) as conn:
+            row = conn.execute(query, params).fetchone()
+            return {"instance_id": INSTANCE_NAME, key: product_json(row)}
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(status_code=409, detail="Product already exists")
 
 
-# Изменение товара — сохранено из ЛР2
-@app.put(
-    "/products/{product_id}",
-    tags=["Catalog"],
-    summary="Изменение товара"
-)
+@app.post("/products", tags=["Catalog"], summary="Создание товара",
+          dependencies=[Depends(require_admin)])
+def create_product(product: Product):
+    return change_product(
+        "INSERT INTO products (name, price) VALUES (%s, %s) RETURNING id, name, price",
+        (product.name, product.price),
+    )
+
+
+@app.put("/products/{product_id}", tags=["Catalog"], summary="Изменение товара",
+         dependencies=[Depends(require_admin)])
 def update_product(product_id: int, product: Product):
-    if product_id not in products:
-        raise HTTPException(
-            status_code=404,
-            detail="Product not found"
-        )
-
-    products[product_id] = {
-        "id": product_id,
-        "name": product.name,
-        "price": product.price
-    }
-
-    return {
-        "instance_id": INSTANCE_NAME,
-        "product": products[product_id]
-    }
+    return change_product(
+        "UPDATE products SET name = %s, price = %s WHERE id = %s RETURNING id, name, price",
+        (product.name, product.price, product_id),
+    )
 
 
-# Удаление товара — только admin
-@app.delete(
-    "/products/{product_id}",
-    tags=["Catalog"],
-    summary="Удаление товара",
-    dependencies=[Depends(bearer_scheme)]
-)
-
-def delete_product(
-    product_id: int,
-    x_user_role: str = Header(default="", alias="X-User-Role")
-):
-    if x_user_role != "admin":
-        raise HTTPException(
-            status_code=403,
-            detail="Forbidden: admin only"
-        )
-
-    if product_id not in products:
-        raise HTTPException(
-            status_code=404,
-            detail="Product not found"
-        )
-
-    deleted_product = products.pop(product_id)
-
-    return {
-        "instance_id": INSTANCE_NAME,
-        "deleted": deleted_product
-    }
+@app.delete("/products/{product_id}", tags=["Catalog"], summary="Удаление товара",
+            dependencies=[Depends(require_admin)])
+def delete_product(product_id: int):
+    return change_product(
+        "DELETE FROM products WHERE id = %s RETURNING id, name, price",
+        (product_id,), key="deleted",
+    )
 
 
 # ЛР8. Структурированное логирование
