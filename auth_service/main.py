@@ -7,7 +7,8 @@ import jwt
 import psycopg
 from psycopg.rows import dict_row
 import requests
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr
 from passlib.context import CryptContext
 from contextlib import asynccontextmanager
@@ -152,24 +153,16 @@ def login(user: UserData):
     tags=["Auth"],
     summary="Получение данных текущего пользователя"
 )
-def me(authorization: str = Header(None)):
+def me(authorization: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False))):
     if authorization is None:
         raise HTTPException(
             status_code=401,
             detail="Authorization header is required"
         )
 
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid authorization header"
-        )
-
-    token = authorization.split(" ", 1)[1]
-
     try:
         payload = jwt.decode(
-            token,
+            authorization.credentials,
             SECRET_KEY,
             algorithms=[ALGORITHM]
         )

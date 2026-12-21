@@ -2,12 +2,19 @@ from unittest import TestCase
 
 import psycopg
 from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import ValidationError
 
-from main import RegisterData, UserData, login, me, register, pwd_context
+from main import app, RegisterData, UserData, login, me, register, pwd_context
 
 
 class Accounts(TestCase):
+    def test_swagger_profile_authorization(self):
+        paths = app.openapi()["paths"]
+        self.assertIn({"HTTPBearer": []}, paths["/me"]["get"].get("security", []))
+        for path in ("/api/auth/login", "/api/auth/register"):
+            self.assertFalse(paths[path]["post"].get("security"))
+
     def test_registration_login_and_me(self):
         data = {"email": "buyer@example.com", "password": "TestLogin123!"}
         with self.assertRaises(ValidationError):
@@ -24,4 +31,8 @@ class Accounts(TestCase):
             login(UserData(email=data["email"], password="invalid"))
         self.assertEqual(denied.exception.status_code, 401)
         token = login(UserData(**data))["access_token"]
-        self.assertEqual(me("Bearer " + token), {"email": data["email"], "role": "user"})
+        credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+        self.assertEqual(me(credentials), {"email": data["email"], "role": "user"})
+        with self.assertRaises(HTTPException) as missing:
+            me(None)
+        self.assertEqual(missing.exception.status_code, 401)
