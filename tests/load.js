@@ -11,6 +11,11 @@ export const options = {
         { duration: '30s', target: 0 },
     ],
 
+    thresholds: {
+        checks: ['rate==1'],
+        http_req_failed: ['rate==0'],
+    },
+
     summaryTrendStats: [
         'avg', 'min', 'max',
         'p(50)', 'p(95)', 'p(99)'
@@ -88,13 +93,13 @@ export default function (user) {
     const products = catalogRes.json('products');
 
     if (!check(products, {
-        'catalog is not empty': p => p.length > 0
+        'priced catalog item available': p => Array.isArray(p) && p.some(item => item.price > 0)
     })) {
         sleep(1);
         return;
     }
 
-    const product = products[0];
+    const product = products.find(item => item.price > 0);
 
     // 3. Create order
     const orderRes = http.post(
@@ -113,7 +118,10 @@ export default function (user) {
     );
 
     check(orderRes, {
-        'order created': r => r.status === 201
+        'order created': r => r.status === 201 && r.json('order_id') > 0,
+        'order matches user and price': r => r.status === 201
+            && r.json('event.payload.user_id') === payload.sub
+            && r.json('event.payload.amount') === product.price
     });
 
     sleep(1);

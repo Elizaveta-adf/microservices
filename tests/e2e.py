@@ -1,6 +1,7 @@
 import json
 import time
 import base64
+from decimal import Decimal
 from uuid import uuid4
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -34,7 +35,7 @@ trace.set_tracer_provider(provider)
 
 tracer = trace.get_tracer("e2e-test")
 
-span = tracer.start_span("Lab9 E2E scenario")
+span = tracer.start_span("Marketplace E2E scenario")
 
 ctx_token = context.attach(
     trace.set_span_in_context(span)
@@ -74,7 +75,7 @@ def request(method, path, data=None, expected=200):
 
 
 def wait_for_order(order_id):
-    for _ in range(20):
+    for attempt in range(32):
         try:
             order = request("GET", f"/orders/{order_id}")
 
@@ -85,14 +86,14 @@ def wait_for_order(order_id):
             if error.code != 404:
                 raise
 
-        time.sleep(1)
+        time.sleep(min(4, attempt + 1))
 
-    raise RuntimeError("Order processing timeout")
+    raise RuntimeError(f"Order {order_id} processing timeout")
 
 
 # 1. Registration
 user = {
-    "email": f"lab9-{uuid4().hex[:8]}@example.com",
+    "email": f"market-{uuid4().hex[:12]}@example.com",
     "password": "Lab9Test123!"
 }
 
@@ -112,7 +113,8 @@ user_id = json.loads(
     base64.urlsafe_b64decode(payload)
 )["sub"]
 
-print("[PASS] 2. JWT received")
+assert request("GET", "/auth/me") == {"email": user["email"], "role": "user"}
+print("[PASS] 2. JWT received, account verified")
 print("User ID:", user_id)
 
 
@@ -121,7 +123,7 @@ catalog = request("GET", "/catalog/products")
 
 assert len(catalog["products"]) > 0
 
-product = catalog["products"][0]
+product = next(p for p in catalog["products"] if p["price"] > 0)
 
 print("[PASS] 3. Catalog received")
 print("Catalog instance:", catalog["instance_id"])
@@ -145,47 +147,52 @@ order_data = {
     "amount": product["price"]
 }
 
-for attempt in range(2):
-    created = request(
-        "POST",
-        "/orders",
-        order_data,
-        expected=201
-    )
-
+# Run without competing order writers. The mock payment service accepts
+# odd order numbers and declines even numbers, so exercise both paths.
+orders = {}
+for _ in range(2):
+    created = request("POST", "/orders", order_data, expected=201)
     order_id = created["order_id"]
-
-    print("[PASS] 4. Order created:", order_id)
-
+    assert order_id not in orders, "Order number reused"
     order = wait_for_order(order_id)
+    assert order["id"] == order_id and str(order["user_id"]) == user_id
+    assert order["items"] == order_data["items"] and order["amount"] == product["price"]
+    expected = "CONFIRMED" if order_id % 2 else "CANCELLED"
+    assert order["status"] == expected, order
+    orders[order_id] = order
+    print("Order", order_id, expected)
 
-    if order["status"] == "CONFIRMED":
-        break
+assert {o["status"] for o in orders.values()} == {"CONFIRMED", "CANCELLED"}
+print("[PASS] 4. Two distinct orders belong to the authenticated user")
+print("[PASS] 5. Payment approval and decline verified")
 
-    print("Payment declined. Trying next order.")
+result = request("POST", "/graphql", {
+    "query": """query Orders($uid: ID!) {
+        orders(userId: $uid) { id userId items { quantity product { id name price } } }
+    }""",
+    "variables": {"uid": user_id},
+})
+assert not result.get("errors"), result
+rows = result["data"]["orders"]
+assert {row["id"] for row in rows} == set(orders)
+for row in rows:
+    assert row["userId"] == user_id
+    assert row["items"] == [{"quantity": 1, "product": product}]
+print("[PASS] 6. GraphQL orders and product details verified")
 
-assert order["status"] == "CONFIRMED"
-assert str(order["user_id"]) == str(user_id)
 
-print("[PASS] 5. Automatic payment completed")
-print("[PASS] 6. Order status: CONFIRMED")
-
-
-# 7. Analytics verification
+# 7. Wait for the independent analytics consumer, without floating-point addition.
 for _ in range(20):
     after = request("GET", "/analytics/summary")
-
     if (
-        after["total_orders"] > before["total_orders"]
-        and after["paid_amount"]
-        >= before["paid_amount"] + product["price"]
-        and after["status_counts"]["CONFIRMED"]
-        > before["status_counts"]["CONFIRMED"]
+        after["total_orders"] >= before["total_orders"] + 2
+        and Decimal(str(after["paid_amount"]))
+        >= Decimal(str(before["paid_amount"])) + Decimal(str(product["price"]))
+        and all(after["status_counts"][s] > before["status_counts"][s]
+                for s in ("CONFIRMED", "CANCELLED"))
     ):
         break
-
     time.sleep(1)
-
 else:
     raise RuntimeError("Analytics was not updated")
 
