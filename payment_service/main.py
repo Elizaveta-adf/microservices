@@ -1,9 +1,9 @@
 import json
 import os
 import time
-import uuid
 import threading
 from grpc_server import serve
+from payments import record_payment
 from json_logger import log_event
 
 import pika
@@ -53,20 +53,14 @@ def process_order(channel, method, properties, body):
             order_id=order_id
         )
 
-        if order_id % 2 == 1:
+        payment, created = record_payment(order_id, data["amount"])
+        result = {"order_id": order_id}
+        if payment["status"] == "SUCCESS":
             event_type = "PaymentCompleted"
-
-            result = {
-                "order_id": order_id,
-                "transaction_id": str(uuid.uuid4())
-            }
+            result["transaction_id"] = str(payment["transaction_id"])
         else:
             event_type = "PaymentFailed"
-
-            result = {
-                "order_id": order_id,
-                "reason": "Payment declined (test scenario)"
-            }
+            result["reason"] = payment["reason"]
 
         message = {
             "event_type": event_type,
@@ -83,9 +77,11 @@ def process_order(channel, method, properties, body):
             channel.basic_publish(
                 exchange=EXCHANGE_NAME,
                 routing_key=event_type,
+                mandatory=True,
                 body=json.dumps(message),
                 properties=pika.BasicProperties(
                     delivery_mode=2,
+                    message_id=f"payment-{order_id}",
                     headers=outgoing_headers
                 )
             )
@@ -97,11 +93,8 @@ def process_order(channel, method, properties, body):
                 event_type=event_type,
                 order_id=order_id
             )
-        PAYMENTS.labels(
-            status="success"
-            if event_type == "PaymentCompleted"
-            else "failed"
-        ).inc()
+        if created:
+            PAYMENTS.labels(status=payment["status"].lower()).inc()
 
         channel.basic_ack(
             delivery_tag=method.delivery_tag
@@ -138,6 +131,12 @@ def main():
         routing_key="OrderCreated"
     )
 
+    # Bind the durable reply queue even if the orders consumer is restarting.
+    channel.queue_declare(queue="orders_payment_results", durable=True)
+    for result in ("PaymentCompleted", "PaymentFailed"):
+        channel.queue_bind(exchange=EXCHANGE_NAME, queue="orders_payment_results",
+                           routing_key=result)
+    channel.confirm_delivery()
     channel.basic_qos(prefetch_count=1)
 
     channel.basic_consume(
@@ -151,10 +150,10 @@ def main():
         "Payment Service is waiting for OrderCreated"
     )
 
+    start_http_server(8001)
     channel.start_consuming()
 
 
 if __name__ == "__main__":
-    start_http_server(8001)
     threading.Thread(target=serve, daemon=True).start()
     main()

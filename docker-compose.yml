@@ -210,9 +210,14 @@ services:
     build:
       context: ./payment_service
     container_name: payment
+    restart: on-failure
     environment:
+      <<: *pg-client
+      PGDATABASE: payment_db
       RABBITMQ_HOST: rabbitmq
     depends_on:
+      db-init:
+        condition: service_completed_successfully
       rabbitmq:
         condition: service_healthy
     healthcheck:

@@ -1,11 +1,10 @@
-import time
-import uuid
 from concurrent import futures
 
 import grpc
 
 import payment_pb2
 import payment_pb2_grpc
+from payments import find_payment
 
 
 class PaymentServicer(payment_pb2_grpc.PaymentServiceServicer):
@@ -26,10 +25,19 @@ class PaymentServicer(payment_pb2_grpc.PaymentServiceServicer):
                 "Payment service temporarily unavailable"
             )
 
+        try:
+            order_id = int(request.order_id)
+        except ValueError:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Invalid order id")
+        payment = find_payment(order_id)
+        if payment is None:
+            return payment_pb2.PaymentResponse(
+                status="PROCESSING", message="No payment result recorded"
+            )
         return payment_pb2.PaymentResponse(
-            transaction_id=str(uuid.uuid4()),
-            status="SUCCESS",
-            message="Payment completed successfully"
+            transaction_id=str(payment["transaction_id"] or ""),
+            status=payment["status"],
+            message=payment["reason"] or "Payment completed successfully",
         )
 
 
