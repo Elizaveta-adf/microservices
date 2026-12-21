@@ -74,6 +74,27 @@ def request(method, path, data=None, expected=200):
         return json.loads(response.read())
 
 
+def check_graphiql_access():
+    url = BASE_URL + "/graphql"
+    html = {"Accept": "text/html"}
+    with urlopen(Request(url, headers=html), timeout=15) as page:
+        assert page.headers.get_content_type() == "text/html"
+        assert b"graphiql" in page.read().lower()
+
+    # Only the editor itself should load before the user enters a JWT.
+    for req in (
+        Request(url + "?query=%7B__typename%7D", headers=html),
+        Request(url, data=b'{"query":"{__typename}"}',
+                headers={**html, "Content-Type": "application/json"}),
+    ):
+        try:
+            with urlopen(req, timeout=15):
+                raise AssertionError(f"Anonymous GraphQL {req.get_method()} accepted")
+        except HTTPError as error:
+            if error.code != 401:
+                raise
+
+
 def wait_for_order(order_id):
     for attempt in range(32):
         try:
@@ -166,6 +187,7 @@ assert {o["status"] for o in orders.values()} == {"CONFIRMED", "CANCELLED"}
 print("[PASS] 4. Two distinct orders belong to the authenticated user")
 print("[PASS] 5. Payment approval and decline verified")
 
+check_graphiql_access()
 result = request("POST", "/graphql", {
     "query": """query Orders($uid: ID!) {
         orders(userId: $uid) { id userId items { quantity product { id name price } } }
@@ -178,7 +200,7 @@ assert {row["id"] for row in rows} == set(orders)
 for row in rows:
     assert row["userId"] == user_id
     assert row["items"] == [{"quantity": 1, "product": product}]
-print("[PASS] 6. GraphQL orders and product details verified")
+print("[PASS] 6. GraphiQL, JWT enforcement, orders and products verified")
 
 
 # 7. Wait for the independent analytics consumer, without floating-point addition.

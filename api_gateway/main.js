@@ -91,7 +91,15 @@ function authMiddleware(req, res, next) {
         "/orders/openapi.json"
     ];
 
-    if (publicPaths.includes(req.path)) {
+    // Только HTML-страница GraphiQL. Запросы с параметрами и POST требуют JWT.
+    const isGraphiQLPage =
+        req.method === "GET" &&
+        req.originalUrl === "/graphql" &&
+        req.headers.accept?.includes("text/html") &&
+        !req.headers["transfer-encoding"] &&
+        Number(req.headers["content-length"] || 0) === 0;
+
+    if (isGraphiQLPage || publicPaths.includes(req.path)) {
         return next();
     }
 

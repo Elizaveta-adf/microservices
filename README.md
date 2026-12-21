@@ -88,6 +88,7 @@ docker compose logs db-init
 | API Gateway | http://localhost:8081 |
 | Auth Swagger | http://localhost:8081/auth/docs |
 | Order Swagger | http://localhost:8081/orders/docs |
+| GraphiQL | http://localhost:8081/graphql |
 | Consul | http://localhost:8500/ui/ |
 | RabbitMQ | http://localhost:15672 |
 | Kafka UI | http://localhost:8082 |
@@ -95,6 +96,34 @@ docker compose logs db-init
 | Prometheus | http://localhost:9090 |
 | Jaeger | http://localhost:16686 |
 | Loki API | http://localhost:3100 |
+
+## Заказы покупателя в GraphiQL
+
+В Auth Swagger выполните `POST /api/auth/login`. Откройте
+[GraphiQL](http://localhost:8081/graphql) без параметров в адресе.
+Во вкладке **Headers** замените `TOKEN` значением `access_token`.
+
+```json
+{"Authorization": "Bearer TOKEN"}
+```
+
+В левом редакторе замените `UUID` идентификатором покупателя из заказа.
+Выполните запрос сочетанием Ctrl+Enter.
+
+```graphql
+{
+  orders(userId: "UUID") {
+    id
+    items {
+      quantity
+      product { name price }
+    }
+  }
+}
+```
+
+Страница редактора открывается без входа. Для загрузки схемы и выполнения
+запросов шлюз проверяет JWT. После проверки очистите **Headers**.
 
 ## Проверка PostgreSQL и GraphQL
 
