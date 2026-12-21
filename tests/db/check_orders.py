@@ -9,12 +9,22 @@ from psycopg.rows import dict_row
 
 from event_store import get_events, is_live_event, next_order_id, save_event
 from kafka_producer import publish_one
+from main import app
 from order_commands import create_order, pay_order
 from order_projection import apply_projection, get_order_projection, get_all_projections
 from recovery import restore_history
 
 
 class Orders(TestCase):
+    def test_swagger_authorization_for_all_order_operations(self):
+        paths = app.openapi()["paths"]
+        for path, methods in paths.items():
+            for method, operation in methods.items():
+                with self.subTest(path=path, method=method):
+                    self.assertIn({"HTTPBearer": []}, operation.get("security", []))
+                    params = {p["name"].lower() for p in operation.get("parameters", [])}
+                    self.assertNotIn("x-user-role", params)
+
     def test_import_restart_and_outbox_retry(self):
         items = [{"product_id": 1, "quantity": 1}]
         old = dict(orderId=2882, eventId=str(uuid4()), version=1, eventType="OrderCreated",

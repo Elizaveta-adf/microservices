@@ -71,24 +71,22 @@ async def lifespan(app: FastAPI):
 
     yield
 
+
+# The gateway verifies JWTs. GraphQL and monitoring also call this service internally.
+bearer_scheme = HTTPBearer(auto_error=False)
 app = FastAPI(
     title="Order Service — CQRS + Event Sourcing",
     lifespan=lifespan,
+    dependencies=[Depends(bearer_scheme)],
     docs_url="/orders/docs",
     openapi_url="/orders/openapi.json"
 )
 
-bearer_scheme = HTTPBearer(auto_error=False)
 
-
-@app.post(
-    "/orders",
-    status_code=201,
-    dependencies=[Depends(bearer_scheme)]
-)
+@app.post("/orders", status_code=201)
 def create_order_endpoint(
     order_data: CreateOrder,
-    x_user_role: str = Header(default="", alias="X-User-Role")
+    x_user_role: str = Header(default="", alias="X-User-Role", include_in_schema=False)
 ):
     # Создавать заказ могут user и admin
     if x_user_role not in ("user", "admin"):
