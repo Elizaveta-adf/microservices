@@ -91,15 +91,27 @@ function authMiddleware(req, res, next) {
         "/orders/openapi.json"
     ];
 
-    // Только HTML-страница GraphiQL. Запросы с параметрами и POST требуют JWT.
-    const isGraphiQLPage =
+    // GraphiQL сохраняет текст редактора в URL. На сервер передаём только
+    // адрес HTML-страницы. GET с query и все POST по-прежнему требуют JWT.
+    if (
         req.method === "GET" &&
-        req.originalUrl === "/graphql" &&
-        req.headers.accept?.includes("text/html") &&
+        (req.path === "/graphql" || req.path === "/graphql/") &&
+        req.accepts("html") &&
         !req.headers["transfer-encoding"] &&
-        Number(req.headers["content-length"] || 0) === 0;
+        Number(req.headers["content-length"] || 0) === 0
+    ) {
+        const params = new URLSearchParams(req.url.slice(req.path.length));
+        if ([...params.keys()].every(key => key === "q" || key === "variables")) {
+            if (req.path === "/graphql/") {
+                return res.redirect(302, "/graphql" + req.url.slice(req.path.length));
+            }
+            req.url = "/graphql";
+            req.headers.accept = "text/html";
+            return next();
+        }
+    }
 
-    if (isGraphiQLPage || publicPaths.includes(req.path)) {
+    if (publicPaths.includes(req.path)) {
         return next();
     }
 

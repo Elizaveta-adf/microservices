@@ -77,13 +77,15 @@ def request(method, path, data=None, expected=200):
 def check_graphiql_access():
     url = BASE_URL + "/graphql"
     html = {"Accept": "text/html"}
-    with urlopen(Request(url, headers=html), timeout=15) as page:
-        assert page.headers.get_content_type() == "text/html"
-        assert b"graphiql" in page.read().lower()
+    for suffix in ("", "/", "?q=%7B__typename%7D&variables=%7B%7D"):
+        with urlopen(Request(url + suffix, headers=html), timeout=15) as page:
+            assert page.headers.get_content_type() == "text/html"
+            assert b"graphiql" in page.read().lower()
 
     # Only the editor itself should load before the user enters a JWT.
     for req in (
         Request(url + "?query=%7B__typename%7D", headers=html),
+        Request(url + "?q=test&query=%7B__typename%7D", headers=html),
         Request(url, data=b'{"query":"{__typename}"}',
                 headers={**html, "Content-Type": "application/json"}),
     ):
