@@ -1,63 +1,58 @@
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
-from threading import Lock
+from event_store import read_stream
+from order_aggregate import rehydrate
 
-read_orders = {}
-read_lock = Lock()
+
+def refresh_order(conn, order_id):
+    # Rebuild just this order. A duplicate or delayed Kafka message cannot
+    # roll back a newer projection or skip an intervening status transition.
+    events = read_stream(conn, order_id)
+    if not events or events[0]["eventType"] != "OrderCreated":
+        return
+    order = rehydrate(events)
+    conn.execute(
+        """
+        INSERT INTO orders (id, user_id, items, amount, status, version)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT (id) DO UPDATE SET status = excluded.status, version = excluded.version
+        WHERE orders.version < excluded.version
+        """,
+        (order_id, str(order["user_id"]), Jsonb(order["items"]),
+         order["amount"], order["status"], events[-1]["version"]),
+    )
 
 
 def apply_projection(event):
-    order_id = event["orderId"]
-    event_type = event["eventType"]
-    payload = event["payload"]
-    version = event["version"]
+    with psycopg.connect(row_factory=dict_row) as conn:
+        refresh_order(conn, event["orderId"])
 
-    with read_lock:
-        current = read_orders.get(order_id)
 
-        if current and version <= current["version"]:
-            return
-
-        if event_type == "OrderCreated":
-            read_orders[order_id] = {
-                "id": order_id,
-                "user_id": payload["user_id"],
-                "items": payload["items"],
-                "amount": payload["amount"],
-                "status": "CREATED",
-                "version": version
-            }
-
-        elif event_type == "OrderPaid":
-            if current and version == current["version"] + 1:
-                current["status"] = "CONFIRMED"
-                current["version"] = version
-
-        elif event_type == "OrderCancelled":
-            if current and version == current["version"] + 1:
-                current["status"] = "CANCELLED"
-                current["version"] = version
+def public_order(row):
+    if row is None:
+        return None
+    # Legacy clients used integer user IDs, Auth issues UUIDs.
+    if row["user_id"].isdigit():
+        row["user_id"] = int(row["user_id"])
+    row["amount"] = float(row["amount"])
+    return row
 
 
 def get_order_projection(order_id):
-    with read_lock:
-        order = read_orders.get(order_id)
-        if not order:
-            return None
-
-        return {
-            key: value
-            for key, value in order.items()
-            if key != "version"
-        }
+    with psycopg.connect(row_factory=dict_row) as conn:
+        return public_order(conn.execute(
+            "SELECT id, user_id, items, amount, status FROM orders WHERE id = %s",
+            (order_id,),
+        ).fetchone())
 
 
-def get_all_projections():
-    with read_lock:
-        return [
-            {
-                key: value
-                for key, value in order.items()
-                if key != "version"
-            }
-            for order in read_orders.values()
-        ]
+def get_all_projections(user_id=None):
+    query = "SELECT id, user_id, items, amount, status FROM orders"
+    params = ()
+    if user_id is not None:
+        query += " WHERE user_id = %s"
+        params = (str(user_id),)
+    with psycopg.connect(row_factory=dict_row) as conn:
+        return [public_order(row) for row in conn.execute(query + " ORDER BY id", params)]

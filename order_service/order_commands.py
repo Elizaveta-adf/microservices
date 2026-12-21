@@ -1,4 +1,3 @@
-from kafka_producer import publish_order_event
 from event_store import get_events, save_event
 from order_aggregate import rehydrate
 
@@ -20,7 +19,6 @@ def create_order(order_id, user_id, items, amount):
         },
         expected_version=len(events)
     )
-    publish_order_event(event)
     return event
 
 
@@ -40,7 +38,6 @@ def pay_order(order_id):
         payload={},
         expected_version=len(events)
     )
-    publish_order_event(event)
     return event
 
 
@@ -60,5 +57,4 @@ def cancel_order(order_id):
         payload={},
         expected_version=len(events)
     )
-    publish_order_event(event)
     return event

@@ -7,7 +7,6 @@ from opentelemetry import trace, propagate
 from opentelemetry.trace import SpanKind
 
 from order_projection import apply_projection
-from rabbitmq_bridge import forward_event
 from json_logger import log_event
 
 
@@ -25,7 +24,7 @@ def consume_order_events():
             consumer = KafkaConsumer(
                 TOPIC,
                 bootstrap_servers=KAFKA_SERVER,
-                group_id=None,
+                group_id="postgres-order-projection",
                 auto_offset_reset="earliest",
                 enable_auto_commit=False,
                 value_deserializer=lambda value: json.loads(
@@ -64,6 +63,7 @@ def consume_order_events():
                     )
 
                     apply_projection(event)
+                    consumer.commit()
 
                     log_event(
                         "orders",

@@ -6,6 +6,7 @@ import pika
 from opentelemetry import trace, propagate
 from opentelemetry.trace import SpanKind
 from json_logger import log_event
+from event_store import is_live_event
 
 
 RABBITMQ_HOST = os.getenv("RABBITMQ_HOST", "rabbitmq")
@@ -57,6 +58,7 @@ def forward_event(event):
             channel.basic_publish(
                 exchange=EXCHANGE_NAME,
                 routing_key=event_type,
+                mandatory=True,
                 body=json.dumps(message),
                 properties=pika.BasicProperties(
                     delivery_mode=2,
@@ -90,7 +92,7 @@ def consume_bridge_events():
                     "KAFKA_SERVER", "kafka:9092"
                 ),
                 group_id="lab8-rabbitmq-bridge",
-                auto_offset_reset="latest",
+                auto_offset_reset="earliest",
                 enable_auto_commit=False,
                 value_deserializer=lambda value: json.loads(
                     value.decode("utf-8")
@@ -118,7 +120,8 @@ def consume_bridge_events():
                     context=parent_context,
                     kind=SpanKind.CONSUMER
                 ):
-                    forward_event(event)
+                    if is_live_event(event):
+                        forward_event(event)
 
                 consumer.commit()
 

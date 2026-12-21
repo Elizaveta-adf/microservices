@@ -1,13 +1,14 @@
-
 import threading
 from contextlib import asynccontextmanager
+from decimal import Decimal
 
 from fastapi import FastAPI, HTTPException, Header, Depends
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, Field
 
-from event_store import get_events
-from order_aggregate import rehydrate
+from event_store import next_order_id
+from recovery import restore_history
+from kafka_producer import publish_pending_events
 from order_commands import create_order, pay_order, cancel_order
 from order_projection import get_order_projection, get_all_projections
 from order_consumer import consume_order_events
@@ -41,14 +42,14 @@ class OrderItem(BaseModel):
 class CreateOrder(BaseModel):
     user_id: PositiveInt | UUID
     items: list[OrderItem] = Field(min_length=1)
-    amount: float = Field(gt=0)
-
-
-next_order_id = 1
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    restore_history()
+    threading.Thread(target=publish_pending_events, daemon=True).start()
+
     consumer_thread = threading.Thread(
         target=consume_order_events,
         daemon=True
@@ -89,8 +90,6 @@ def create_order_endpoint(
     order_data: CreateOrder,
     x_user_role: str = Header(default="", alias="X-User-Role")
 ):
-    global next_order_id
-
     # Создавать заказ могут user и admin
     if x_user_role not in ("user", "admin"):
         raise HTTPException(
@@ -98,18 +97,17 @@ def create_order_endpoint(
             detail="Forbidden: authentication required"
         )
 
-    order_id = next_order_id
-    next_order_id += 1
+    order_id = next_order_id()
 
     try:
         event = create_order(
             order_id=order_id,
             user_id=order_data.model_dump(mode="json")["user_id"],
             items=[item.model_dump() for item in order_data.items],
-            amount=order_data.amount
+            amount=float(order_data.amount)
         )
         ORDERS_CREATED.inc()
-        ORDERS_AMOUNT.inc(order_data.amount)
+        ORDERS_AMOUNT.inc(float(order_data.amount))
         return {
             "order_id": order_id,
             "event": event
@@ -145,10 +143,7 @@ def get_orders():
 
 @app.get("/orders/user/{user_id}")
 def get_user_orders(user_id: PositiveInt | UUID):
-    return [
-        order for order in get_all_projections()
-        if str(order["user_id"]) == str(user_id)
-    ]
+    return get_all_projections(user_id)
 
 
 @app.get("/orders/{order_id}")

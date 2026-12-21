@@ -123,13 +123,18 @@ services:
     build:
       context: ./order_service
     container_name: orders
+    restart: on-failure
     environment:
+      <<: *pg-client
+      PGDATABASE: orders_db
       INSTANCE_NAME: orders
       PORT: 8000
       CONSUL_URL: http://consul:8500
       RABBITMQ_HOST: rabbitmq
       KAFKA_SERVER: kafka:9092
     depends_on:
+      db-init:
+        condition: service_completed_successfully
       consul:
         condition: service_healthy
       rabbitmq:
@@ -141,7 +146,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 20s
+      start_period: 90s
 
   nginx:
     image: nginx:alpine
