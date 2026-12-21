@@ -3,6 +3,7 @@ import os
 import time
 from json_logger import log_event
 import pika
+import psycopg
 
 from tracing import setup_tracing
 from opentelemetry import propagate
@@ -57,25 +58,24 @@ def handle_event(channel, method, properties, body):
             order_id=order_id
         )
 
-        if event_type == "PaymentCompleted":
-            log_event(
-                "notification",
-                "INFO",
-                f"Заказ {order_id} успешно оплачен",
-                order_id=order_id
-            )
+        text = {
+            "PaymentCompleted": f"Заказ {order_id} успешно оплачен",
+            "OrderCancelled": f"Заказ {order_id} отменён",
+        }.get(event_type)
+        if text:
+            with psycopg.connect() as conn:
+                inserted = conn.execute(
+                    """
+                    INSERT INTO notifications (order_id, event_type, message)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (order_id, event_type) DO NOTHING
+                    """,
+                    (order_id, event_type, text),
+                ).rowcount
+            if inserted:
+                log_event("notification", "INFO", text, order_id=order_id)
+                NOTIFICATIONS.labels(event_type=event_type).inc()
 
-        elif event_type == "OrderCancelled":
-            log_event(
-                "notification",
-                "INFO",
-                f"Заказ {order_id} отменён",
-                order_id=order_id
-            )
-        if event_type in ("PaymentCompleted", "OrderCancelled"):
-            NOTIFICATIONS.labels(
-                event_type=event_type
-            ).inc()
         channel.basic_ack(
             delivery_tag=method.delivery_tag
         )
@@ -131,9 +131,9 @@ def main():
         "Notification Service is waiting for events"
     )
 
+    start_http_server(8001)
     channel.start_consuming()
 
 
 if __name__ == "__main__":
-    start_http_server(8001)
     main()

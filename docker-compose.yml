@@ -216,6 +216,8 @@ services:
       PGDATABASE: payment_db
       RABBITMQ_HOST: rabbitmq
     depends_on:
+      notification:
+        condition: service_healthy
       db-init:
         condition: service_completed_successfully
       rabbitmq:
@@ -231,9 +233,14 @@ services:
     build:
       context: ./notification_service
     container_name: notification
+    restart: on-failure
     environment:
+      <<: *pg-client
+      PGDATABASE: notification_db
       RABBITMQ_HOST: rabbitmq
     depends_on:
+      db-init:
+        condition: service_completed_successfully
       rabbitmq:
         condition: service_healthy
     healthcheck:
