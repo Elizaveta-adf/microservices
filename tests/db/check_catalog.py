@@ -3,11 +3,20 @@ from unittest import TestCase
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from main import (Product, require_admin, create_product, update_product, delete_product,
+from main import (app, Product, require_admin, create_product, update_product, delete_product,
                   get_products, get_products_paginated, get_product_by_id)
 
 
 class Catalog(TestCase):
+    def test_swagger_sends_bearer_for_catalog_reads(self):
+        schema = app.openapi()
+        scheme = schema["components"]["securitySchemes"]["HTTPBearer"]
+        self.assertEqual((scheme["type"], scheme["scheme"]), ("http", "bearer"))
+        for path in ("/api/catalog/products", "/api/catalog/products/{product_id}"):
+            with self.subTest(path=path):
+                operation = schema["paths"][path]["get"]
+                self.assertIn({"HTTPBearer": []}, operation.get("security", []))
+
     def test_seed_pagination_and_crud(self):
         rows = get_products()["products"]
         self.assertEqual(len(rows), 6)

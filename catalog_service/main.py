@@ -102,7 +102,8 @@ def get_products():
         return {"instance_id": INSTANCE_NAME, "products": [product_json(p) for p in rows]}
 
 
-@app.get("/api/catalog/products", tags=["Catalog"], summary="Список товаров с пагинацией")
+@app.get("/api/catalog/products", tags=["Catalog"], summary="Список товаров с пагинацией",
+         dependencies=[Depends(bearer_scheme)])
 def get_products_paginated(page: int = Query(1, ge=1), size: int = Query(10, ge=1, le=100)):
     with psycopg.connect(row_factory=dict_row) as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -120,7 +121,8 @@ def get_products_paginated(page: int = Query(1, ge=1), size: int = Query(10, ge=
         }
 
 
-@app.get("/api/catalog/products/{product_id}", tags=["Catalog"], summary="Товар по ID")
+@app.get("/api/catalog/products/{product_id}", tags=["Catalog"], summary="Товар по ID",
+         dependencies=[Depends(bearer_scheme)])
 def get_product_by_id(product_id: int):
     with psycopg.connect(row_factory=dict_row) as conn:
         row = conn.execute(
