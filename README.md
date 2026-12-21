@@ -1,13 +1,12 @@
-# Microservices — интернет-магазин
+# Маркетплейс новогодних игрушек и украшений
 
 Учебный проект по дисциплине «Архитектура информационных систем».
 
 ## Описание проекта
 
-Микросервисная система интернет-магазина, реализующая
-регистрацию пользователей, управление каталогом товаров,
-создание и оплату заказов, отправку уведомлений
-и сбор аналитической статистики.
+Покупатель регистрируется, выбирает товары из каталога и оформляет заказ.
+Система имитирует оплату, сохраняет уведомления и считает сумму продаж.
+В начальном каталоге шесть товаров, включая ёлочные шары, гирлянды и мишуру.
 
 ## Используемые технологии
 
@@ -31,23 +30,56 @@
 - Docker Desktop с Docker Compose
 - Python 3.11 или совместимая версия для запуска тестов
 
-## Запуск проекта
+## Первый запуск
 
 ```powershell
-git clone https://github.com/Elizaveta-adf/microservices.git
-cd microservices
+git clone --branch feature/course-postgresql https://github.com/Elizaveta-adf/microservices.git
+Set-Location microservices
 Copy-Item .env.example .env
 ```
 
-Укажите собственные значения JWT_SECRET и POSTGRES_PASSWORD
-в файле .env.
+Задайте собственные значения `JWT_SECRET` и `POSTGRES_PASSWORD` в `.env`.
+Для существующего тома сохраните прежние параметры PostgreSQL.
 
 ```powershell
-docker compose up -d
-docker compose ps
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps -a
+docker compose logs db-init
 ```
 
-Все микросервисы запускаются в контейнерах Docker.
+Контейнер `db-init` выполняет SQL из [database/init](database/init) и завершается
+с кодом 0. Он создаёт недостающие базы и таблицы. Начальные товары добавляются
+только при создании таблицы. Оба экземпляра каталога используют `catalog_db`.
+
+## Обновление существующего проекта
+
+Если в рабочей папке остались локальные правки, откройте ветку в отдельной
+папке. Следующие команды рассчитаны на проект Compose с именем
+`microservices`, работающий из `C:\microservices`. Они обновляют контейнеры этого
+проекта с прежним томом PostgreSQL. Перед обновлением остановите нагрузочный тест.
+
+```powershell
+Set-Location C:\microservices
+git fetch origin
+git worktree add -b course-pg C:\microservices-pg origin/feature/course-postgresql
+Copy-Item .env C:\microservices-pg\.env
+Set-Location C:\microservices-pg
+$env:COMPOSE_PROJECT_NAME = "microservices"
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps -a
+docker compose logs db-init
+```
+
+В новом окне PowerShell снова задайте `$env:COMPOSE_PROJECT_NAME = "microservices"`
+при работе из `C:\microservices-pg`. Используйте одну папку для управления контейнерами.
+
+До первого запуска этой версии сохраните работающий контейнер Kafka.
+При пустом журнале PostgreSQL сервис Orders импортирует доступную историю
+`orders-events`. Старые события повторно на оплату не отправляются.
+Восстановить удалённые из Kafka события или данные, существовавшие только в памяти
+остановленного процесса, автоматически нельзя. Не удаляйте том `postgres_data`.
 
 ## Интерфейсы системы
 
@@ -64,27 +96,46 @@ docker compose ps
 | Jaeger | http://localhost:16686 |
 | Loki API | http://localhost:3100 |
 
-## End-to-end тестирование
+## Проверка PostgreSQL и GraphQL
 
-Установите зависимости тестового скрипта:
+После запуска сервисов выполните из корня проекта в том же окне PowerShell
+
+```powershell
+python tests/check_postgres.py
+docker compose run --rm -T --no-deps -v ./tests:/checks:ro graphql python /checks/check_graphql.py
+```
+
+Первая команда проверяет шесть баз в отдельных временных схемах. Тесты создают
+таблицы дважды, проверяют регистрацию, операции с товарами, восстановление
+заказов, обработку дублей и расчёт выручки. После теста временная схема удаляется.
+Для проверки одного сервиса укажите, например, `--service orders`.
+Вторая команда проверяет GraphQL с UUID и числовым идентификатором.
+
+## Сквозной тест
 
 ```powershell
 python -m pip install -r tests/requirements.txt
-```
-
-Запустите тест:
-
-```powershell
 python tests/e2e.py
 ```
 
-Сценарий проверяет регистрацию, авторизацию, получение
-каталога, создание заказа, автоматическую оплату,
-статус CONFIRMED и обновление аналитики.
+Запускайте тест без параллельной нагрузки. Он регистрирует покупателя и создаёт
+два заказа на товар с положительной ценой. По условиям учебной оплаты нечётный
+номер даёт `CONFIRMED`, чётный — `CANCELLED`. Скрипт проверяет владельца,
+состав и сумму заказов, данные GraphQL и статистику. Записи остаются в БД.
+При успехе выводится `E2E TEST PASSED: 7/7`. По Trace ID можно открыть трейс в Jaeger.
 
-Ожидаемый результат: E2E TEST PASSED: 7/7.
+Проверка сохранности данных после перезапуска
 
-По Trace ID можно открыть полный трейс в Jaeger.
+```powershell
+docker compose restart auth catalog-1 catalog-2 orders payment notification analytics
+docker compose ps
+docker compose exec -T postgres psql -U microservices -d orders_db -c "SELECT id, amount, status FROM orders ORDER BY id DESC LIMIT 5;"
+python tests/e2e.py
+```
+
+Дождитесь `healthy` у перезапущенных сервисов. Замените `microservices` в аргументе
+`-U`, если в `.env` указан другой пользователь. Новые номера заказов должны
+отличаться от сохранённых ранее.
 
 ## Нагрузочное тестирование
 
@@ -106,6 +157,9 @@ docker compose up -d --no-deps gateway
 ```powershell
 docker run --rm --network microservices-network --mount "type=bind,source=$($PWD.Path)\\tests,target=/tests" grafana/k6:2.4.0 run --out json=/tests/load-results.json /tests/load.js
 ```
+
+k6 проверяет статус ответа, номер заказа, идентификатор покупателя и сумму.
+Невыполненная проверка или ошибка HTTP приводит к ненулевому коду выхода.
 
 Параметры нагрузки:
 
@@ -149,13 +203,12 @@ docker compose up -d --no-deps gateway
 ## Остановка системы
 
 ```powershell
-docker compose down
+docker compose stop
 ```
 
 ## Архитектура и результаты тестирования
 
-Подробное описание архитектуры, сервисов, API
-и результатов тестирования приведено в
+Описание архитектуры, API и результаты предыдущих испытаний приведены в
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Автор
