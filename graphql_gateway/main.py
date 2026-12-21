@@ -1,5 +1,5 @@
-
 import os
+from uuid import UUID
 
 import httpx
 import strawberry
@@ -72,7 +72,7 @@ class OrderItem:
 @strawberry.type(description="Заказ пользователя")
 class Order:
     id: int
-    user_id: int
+    user_id: strawberry.ID
     items: list[OrderItem]
 
 
@@ -83,20 +83,24 @@ class Query:
     async def orders(
         self,
         info: strawberry.Info,
-        user_id: int
+        user_id: strawberry.ID
     ) -> list[Order]:
 
+        # Accept UUIDs from Auth as well as legacy numeric user IDs.
+        value = str(user_id)
+        if not value.isdecimal():
+            value = str(UUID(value))
         client = info.context["client"]
 
         response = await client.get(
-            f"{ORDERS_URL}/orders/user/{user_id}"
+            f"{ORDERS_URL}/orders/user/{value}"
         )
         response.raise_for_status()
 
         return [
             Order(
                 id=order["id"],
-                user_id=order["user_id"],
+                user_id=strawberry.ID(str(order["user_id"])),
                 items=[
                     OrderItem(**item)
                     for item in order["items"]
