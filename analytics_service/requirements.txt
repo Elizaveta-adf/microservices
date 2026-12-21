@@ -1,7 +1,8 @@
 fastapi
 uvicorn[standard]
-kafka-python
+kafka-python==2.2.15
 opentelemetry-api==1.28.2
 opentelemetry-sdk==1.28.2
 opentelemetry-exporter-otlp-proto-http==1.28.2
 opentelemetry-instrumentation-fastapi==0.49b2
+psycopg[binary]>=3.2,<4

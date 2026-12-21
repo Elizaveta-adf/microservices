@@ -1,10 +1,10 @@
-
 import json
 import os
 import threading
 import time
 from contextlib import asynccontextmanager
 
+import psycopg
 from fastapi import FastAPI
 from kafka import KafkaConsumer
 from tracing import setup_tracing
@@ -18,91 +18,75 @@ tracer = setup_tracing("analytics")
 KAFKA_SERVER = os.getenv("KAFKA_SERVER", "kafka:9092")
 TOPIC = "orders-events"
 
-orders = {}
-lock = threading.Lock()
+STATUS = {
+    "OrderCreated": "CREATED",
+    "OrderPaid": "CONFIRMED",
+    "OrderCancelled": "CANCELLED",
+}
 
 
-
-def process_event(event):
-    order_id = event["orderId"]
+def process_event(conn, event):
     event_type = event["eventType"]
-    payload = event["payload"]
-    version = event["version"]
+    if event_type not in STATUS:
+        return
+    amount = event["payload"]["amount"] if event_type == "OrderCreated" else None
+    conn.execute(
+        """
+        INSERT INTO order_stats AS current (order_id, amount, status, version)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (order_id) DO UPDATE SET
+            amount = coalesce(current.amount, excluded.amount),
+            status = CASE WHEN excluded.version > current.version
+                          THEN excluded.status ELSE current.status END,
+            version = greatest(current.version, excluded.version)
+        WHERE excluded.version > current.version
+           OR (current.amount IS NULL AND excluded.amount IS NOT NULL)
+        """,
+        (event["orderId"], amount, STATUS[event_type], event["version"]),
+    )
 
-    with lock:
-        current = orders.get(order_id)
 
-        if current and version <= current["version"]:
-            return
-
-        if event_type == "OrderCreated":
-            orders[order_id] = {
-                "amount": payload["amount"],
-                "status": "CREATED",
-                "version": version
-            }
-
-        elif event_type == "OrderPaid":
-            if current and version == current["version"] + 1:
-                current["status"] = "CONFIRMED"
-                current["version"] = version
-
-        elif event_type == "OrderCancelled":
-            if current and version == current["version"] + 1:
-                current["status"] = "CANCELLED"
-                current["version"] = version
+def consume_batch(conn, batch):
+    with conn.transaction():
+        for records in batch.values():
+            for message in records:
+                carrier = {key: value.decode("utf-8") for key, value in (message.headers or [])
+                           if value is not None}
+                event = message.value
+                with tracer.start_as_current_span(
+                    "Kafka consume " + event["eventType"],
+                    context=propagate.extract(carrier),
+                    kind=SpanKind.CONSUMER,
+                ) as span:
+                    span.set_attribute("messaging.system", "kafka")
+                    span.set_attribute("order.id", event["orderId"])
+                    process_event(conn, event)
 
 
 def consume_events():
     while True:
+        consumer = None
         try:
             consumer = KafkaConsumer(
                 TOPIC,
                 bootstrap_servers=KAFKA_SERVER,
-                group_id=None,
+                group_id="postgres-analytics",
                 auto_offset_reset="earliest",
-                enable_auto_commit=True,
-                value_deserializer=lambda value: json.loads(
-                    value.decode("utf-8")
-                )
+                enable_auto_commit=False,
+                value_deserializer=json.loads,
             )
-
-            print("Analytics consumer started", flush=True)
-
-            for message in consumer:
-                carrier = {
-                    key: value.decode("utf-8")
-                    for key, value in (message.headers or [])
-                    if value is not None
-                }
-
-                context = propagate.extract(carrier)
-                event = message.value
-
-                with tracer.start_as_current_span(
-                    "Kafka consume " + event["eventType"],
-                    context=context,
-                    kind=SpanKind.CONSUMER
-                ) as span:
-
-                    span.set_attribute(
-                        "messaging.system", "kafka"
-                    )
-
-                    span.set_attribute(
-                        "order.id", event["orderId"]
-                    )
-
-                    process_event(event)
-
-                    print(
-                        f"Analytics event: {event['eventType']}",
-                        flush=True
-                    )
-
+            with psycopg.connect(autocommit=True) as conn:
+                while True:
+                    batch = consumer.poll(timeout_ms=1000)
+                    if batch:
+                        consume_batch(conn, batch)
+                        consumer.commit()
         except Exception as error:
             print(f"Analytics consumer error: {error}", flush=True)
             time.sleep(3)
+        finally:
+            if consumer is not None:
+                consumer.close()
 
 
 @asynccontextmanager
@@ -123,39 +107,24 @@ app = FastAPI(
 
 @app.get("/analytics/summary")
 def get_summary():
-    with lock:
-        total_orders = len(orders)
+    with psycopg.connect() as conn:
+        total, paid, average, created, confirmed, cancelled = conn.execute(
+            """
+            SELECT count(*),
+                   coalesce(sum(amount) FILTER (WHERE status = 'CONFIRMED'), 0),
+                   coalesce(avg(amount), 0),
+                   count(*) FILTER (WHERE status = 'CREATED'),
+                   count(*) FILTER (WHERE status = 'CONFIRMED'),
+                   count(*) FILTER (WHERE status = 'CANCELLED')
+            FROM order_stats WHERE amount IS NOT NULL
+            """
+        ).fetchone()
+    return {
+        "total_orders": total,
+        "paid_amount": float(paid),
+        "status_counts": {"CREATED": created, "CONFIRMED": confirmed, "CANCELLED": cancelled},
+        "average_amount": float(average),
+    }
 
-        paid_amount = sum(
-            order["amount"]
-            for order in orders.values()
-            if order["status"] == "CONFIRMED"
-        )
-
-        status_counts = {
-            "CREATED": 0,
-            "CONFIRMED": 0,
-            "CANCELLED": 0
-        }
-
-        for order in orders.values():
-            status_counts[order["status"]] += 1
-
-        total_amount = sum(
-            order["amount"]
-            for order in orders.values()
-        )
-
-        average_amount = (
-            total_amount / total_orders
-            if total_orders > 0 else 0
-        )
-
-        return {
-            "total_orders": total_orders,
-            "paid_amount": paid_amount,
-            "status_counts": status_counts,
-            "average_amount": average_amount
-        }
 
 FastAPIInstrumentor.instrument_app(app)

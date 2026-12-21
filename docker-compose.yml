@@ -297,8 +297,12 @@ services:
       context: ./analytics_service
     container_name: analytics
     environment:
+      <<: *pg-client
+      PGDATABASE: analytics_db
       KAFKA_SERVER: kafka:9092
     depends_on:
+      db-init:
+        condition: service_completed_successfully
       kafka:
         condition: service_healthy
     healthcheck:
